@@ -500,7 +500,7 @@ fn drive(c: &mut Canvas, x: i32, y: i32, bus: Bus) {
         }
         _ => {
             const PIXELS: &[u8] = include_bytes!("../assets/disk-32.argb");
-            for (i, p) in PIXELS.chunks_exact(4).enumerate() {
+            for (i, p) in PIXELS.as_chunks::<4>().0.iter().enumerate() {
                 // Only the solid pixels: no blending needed on a Pi 1.
                 if p[3] >= 128 {
                     let col = u32::from_le_bytes([p[0], p[1], p[2], 0]);
