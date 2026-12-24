@@ -1,0 +1,20 @@
+[package]
+name = "rdisk"
+version = "0.1.0"
+edition = "2021"
+description = "Pasang dan lepas USB dengan aman serta lihat sisa ruang kartu SD di Raspberry Pi 1 (X11, render CPU)"
+license = "MIT"
+publish = false
+
+[dependencies]
+ab_glyph = "0.2"
+libc = "0.2"
+memmap2 = "0.9"
+x11rb = { version = "0.13", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
