@@ -27,6 +27,10 @@ pub struct Volume {
     pub mounts: Vec<String>,
     pub fstype: String,
     pub read_only: bool,
+    /// Partition number, 0 when the disk has no partitions and is used as a whole.
+    pub number: u32,
+    /// First sector of the partition.
+    pub start: u64,
     /// Total and free bytes, known only while mounted.
     pub space: Option<(u64, u64)>,
     swap: bool,
@@ -42,6 +46,8 @@ pub struct Disk {
     /// Bytes not covered by any partition.
     pub unused: u64,
     pub volumes: Vec<Volume>,
+    /// First sector and length of the largest room for a new partition.
+    pub gap: Option<(u64, u64)>,
 }
 
 impl Disk {
@@ -132,6 +138,8 @@ fn volume(dir: &Path, name: &str, mounts: &[Mount], swaps: &[String]) -> Volume 
     Volume {
         name: name.to_string(),
         size: sectors(dir),
+        number: read(dir.join("partition")).parse().unwrap_or(0),
+        start: read(dir.join("start")).parse().unwrap_or(0),
         mounts: mine().map(|m| m.point.clone()).collect(),
         fstype: first.map(|m| m.fstype.clone()).unwrap_or_default(),
         read_only: first.is_some_and(|m| m.read_only),
@@ -139,6 +147,34 @@ fn volume(dir: &Path, name: &str, mounts: &[Mount], swaps: &[String]) -> Volume 
         swap: swaps.contains(&path),
         held: fs::read_dir(dir.join("holders")).is_ok_and(|mut d| d.next().is_some()),
     }
+}
+
+/// Partitions start on a multiple of 1 MiB.
+pub const ALIGN: u64 = 2048;
+/// Smallest partition offered: 64 MiB in sectors.
+pub const MIN_NEW: u64 = 131_072;
+
+/// The largest free stretch of a partitioned disk, from the number, start and length of each
+/// partition. None with an extended partition, whose inside is not handled here.
+fn gap(total: u64, parts: &[(u64, u64, u64)]) -> Option<(u64, u64)> {
+    if parts.is_empty() || parts.iter().any(|&(n, _, len)| n > 4 || len * 512 < MIN_SIZE) {
+        return None;
+    }
+    let mut used: Vec<(u64, u64)> = parts.iter().map(|p| (p.1, p.1 + p.2)).collect();
+    used.sort_unstable();
+    // The end of the disk keeps room for the backup of a GPT.
+    used.push((total.saturating_sub(ALIGN), total));
+    let mut at = ALIGN;
+    let mut best: Option<(u64, u64)> = None;
+    for (start, end) in used {
+        let first = at.div_ceil(ALIGN) * ALIGN;
+        let len = start.saturating_sub(first) / ALIGN * ALIGN;
+        if len >= MIN_NEW && best.is_none_or(|b| len > b.1) {
+            best = Some((first, len));
+        }
+        at = at.max(end);
+    }
+    best
 }
 
 /// List the disks under `sys` (normally `/sys`).
@@ -208,7 +244,19 @@ pub fn scan(sys: &Path, mountinfo: &str, swaps: &str) -> Vec<Disk> {
             read(dir.join("device/vendor")),
             read(dir.join("device/model"))
         );
+        let spans: Vec<(u64, u64, u64)> = parts
+            .iter()
+            .map(|p| {
+                (
+                    p.0,
+                    read(p.1.join("start")).parse().unwrap_or(0),
+                    sectors(&p.1) / 512,
+                )
+            })
+            .collect();
+        let gap = gap(size / 512, &spans);
         disks.push(Disk {
+            gap,
             name,
             model: model.trim().to_string(),
             bus,
@@ -237,6 +285,8 @@ pub fn scan(sys: &Path, mountinfo: &str, swaps: &str) -> Vec<Disk> {
             mounts: points,
             fstype: m.fstype.clone(),
             read_only: m.read_only,
+            number: 0,
+            start: 0,
             space: None,
             swap: false,
             held: false,
@@ -245,6 +295,7 @@ pub fn scan(sys: &Path, mountinfo: &str, swaps: &str) -> Vec<Disk> {
             name: name.to_string(),
             model: String::new(),
             bus: Bus::Gone,
+            gap: None,
             size: 0,
             unused: 0,
             volumes: vec![v],
@@ -336,10 +387,13 @@ pub mod tests {
                 ("device/model", "Cruzer"),
             ],
         );
-        add(
-            &format!("{usb}/sda1"),
-            &[("partition", "1"), ("size", "15631360"), ("dev", "8:1")],
-        );
+        let part = [
+            ("partition", "1"),
+            ("start", "2048"),
+            ("size", "15631360"),
+            ("dev", "8:1"),
+        ];
+        add(&format!("{usb}/sda1"), &part);
         for (link, target) in [("mmcblk0", sd), ("sda", usb)] {
             std::os::unix::fs::symlink(root.join(target), root.join("block").join(link)).unwrap();
         }
@@ -394,6 +448,22 @@ pub mod tests {
         assert!(gone.removable());
         assert_eq!(gone.volumes[0].mounts, ["/media/LAMA"]);
         fs::remove_dir_all(sys).unwrap();
+    }
+
+    #[test]
+    fn finds_the_room_for_a_new_partition() {
+        const GB: u64 = 2_097_152;
+        assert_eq!(
+            gap(8 * GB, &[(1, 2048, 2 * GB)]),
+            Some((2 * GB + 2048, 6 * GB - 4096))
+        );
+        // The larger of two holes.
+        let two = [(1, 2048, GB), (2, 5 * GB, GB)];
+        assert_eq!(gap(8 * GB, &two), Some((GB + 2048, 4 * GB - 2048)));
+        assert_eq!(gap(8 * GB, &[(1, 2048, 8 * GB - 4096)]), None);
+        assert_eq!(gap(8 * GB, &[(1, 2048, 2)]), None);
+        assert_eq!(gap(8 * GB, &[(5, 4096, GB)]), None);
+        assert_eq!(gap(8 * GB, &[]), None);
     }
 
     #[test]

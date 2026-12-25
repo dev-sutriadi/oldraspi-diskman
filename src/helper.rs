@@ -3,6 +3,7 @@
 //! that the system does not run from.
 
 use crate::disk::{self, Disk, Volume};
+use crate::partition;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -36,7 +37,7 @@ pub fn probe(dev: &mut (impl Read + Seek)) -> Option<Probe> {
     };
     let boot = at(0, 512)?;
     if &boot[3..11] == b"EXFAT   " {
-        return found("exfat", String::new());
+        return found("exfat", exfat_label(&boot, &mut at).unwrap_or_default());
     }
     if &boot[3..11] == b"NTFS    " {
         return found("ntfs", String::new());
@@ -54,6 +55,30 @@ pub fn probe(dev: &mut (impl Read + Seek)) -> Option<Probe> {
         return found("iso9660", text(&at(0x8028, 32)?));
     }
     None
+}
+
+/// The label of exFAT is an entry of its root directory.
+fn exfat_label(boot: &[u8], at: &mut impl FnMut(u64, usize) -> Option<Vec<u8>>) -> Option<String> {
+    let word = |p: usize| {
+        Some(u64::from(u32::from_le_bytes(
+            boot.get(p..p + 4)?.try_into().ok()?,
+        )))
+    };
+    let (sector, cluster) = (boot[108], boot[109]);
+    if !(9..=12).contains(&sector) || cluster > 25 - sector {
+        return None;
+    }
+    let first = word(96)?.checked_sub(2)?;
+    let start = (word(88)? + (first << cluster)) << sector;
+    // The label is among the first entries, so one small read is enough.
+    let dir = at(start, 512)?;
+    let e = dir.chunks(32).take_while(|e| e[0] != 0).find(|e| e[0] == 0x83)?;
+    let name: Vec<u16> = e[2..]
+        .chunks(2)
+        .take(usize::from(e[1].min(11)))
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    Some(String::from_utf16_lossy(&name))
 }
 
 /// A directory name for a label. Nothing in it can leave /media.
@@ -105,7 +130,7 @@ pub fn options(fstype: &str, owner: Option<(u32, u32)>) -> String {
     o
 }
 
-fn run(cmd: &str, args: &[&str]) -> Result<(), String> {
+pub fn run(cmd: &str, args: &[&str]) -> Result<(), String> {
     let out = Command::new(cmd)
         .args(args)
         .output()
@@ -189,7 +214,7 @@ fn users(point: &str) -> Vec<String> {
 }
 
 /// Unmount every mount of a volume. Never forced or lazy: data must reach the disk.
-fn unmount(v: &Volume) -> Result<(), String> {
+pub fn unmount(v: &Volume) -> Result<(), String> {
     let mut points = v.mounts.clone();
     // Inner mounts first.
     points.sort_by_key(|p| std::cmp::Reverse(p.len()));
@@ -237,6 +262,10 @@ pub fn main(args: &[String]) -> i32 {
     let done = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["mount", name] => mount(name),
         ["eject", name] => eject(name),
+        ["format", part, seen, fs, label] => partition::format(part, seen, fs, label),
+        ["create", disk, seen, start, len, fs, label] => partition::create(disk, seen, start, len, fs, label),
+        ["delete", part, seen] => partition::delete(part, seen),
+        ["wipe", disk, seen, fs, label] => partition::wipe(disk, seen, fs, label),
         _ => Err("permintaan tidak dikenal".to_string()),
     };
     match done {
@@ -278,6 +307,12 @@ mod tests {
         let mut exfat = vec![0; 512];
         exfat[3..11].copy_from_slice(b"EXFAT   ");
         assert_eq!(probe(&mut Cursor::new(&exfat)).unwrap().fstype, "exfat");
+        // 512-byte sectors, one per cluster, root directory at sector 2.
+        exfat.resize(2048, 0);
+        (exfat[88], exfat[96], exfat[108]) = (2, 2, 9);
+        exfat[1024..1026].copy_from_slice(&[0x83, 2]);
+        exfat[1026..1030].copy_from_slice(&[b'O', 0, b'K', 0]);
+        assert_eq!(probe(&mut Cursor::new(&exfat)).unwrap().label, "OK");
         assert_eq!(probe(&mut Cursor::new(vec![0; 0x9000])), None);
     }
 

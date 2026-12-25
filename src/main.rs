@@ -1,13 +1,15 @@
-//! rdisk: mount and safely remove USB drives, and see the free space of the SD card, on Raspberry Pi 1.
+//! rdisk: mount, remove, partition and format USB drives, and see free space, on Raspberry Pi 1.
 
 mod disk;
 mod draw;
 mod helper;
+mod partition;
 mod ruztpi;
 mod view;
 mod x;
 
-use std::io::{Read, Write};
+use ruztpi_dialog::Secret;
+use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -19,7 +21,7 @@ use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
 
 const HELP: &str = "\
-rdisk - pasang dan lepas USB dengan aman, lihat sisa ruang / mount and safely remove USB drives
+rdisk - pasang, lepas, partisi, dan format USB / mount, remove and partition USB drives
 
 Usage: rdisk            jendela / window
        rdisk --list     daftar di terminal / list in the terminal
@@ -75,7 +77,7 @@ fn list() {
 /// A request to the helper that is running.
 struct Job {
     child: Child,
-    args: [String; 2],
+    args: Vec<String>,
     /// Sent with the password the user typed, not with `sudo -n`.
     typed: bool,
 }
@@ -88,6 +90,8 @@ struct App {
     canvas: draw::Canvas,
     shown: Vec<u32>,
     job: Option<Job>,
+    /// The password, when the person asked to keep it while the window is open.
+    kept: Option<Secret>,
     /// Unshifted and shifted keysym of every keycode.
     keys: Vec<[Keysym; 2]>,
     first_key: Keycode,
@@ -109,6 +113,7 @@ impl App {
             canvas: draw::Canvas::new(view::W, view::H),
             shown: Vec::new(),
             job: None,
+            kept: None,
             keys: Vec::new(),
             first_key: 0,
             quit: false,
@@ -137,6 +142,9 @@ impl App {
         let has = |m: ModMask| u16::from(e.state) & u16::from(m) != 0;
         Some(match plain {
             0xff08 => Key::Backspace,
+            0xff09 | 0xfe20 => Key::Tab,
+            0xff51 => Key::Left,
+            0xff53 => Key::Right,
             0xff52 => Key::Up,
             0xff54 => Key::Down,
             0xff50 => Key::Home,
@@ -161,6 +169,7 @@ impl App {
 
     fn present(&mut self) -> Res<()> {
         self.view.draw(&mut self.canvas, &mut self.f);
+        self.view.draw_dialog(&mut self.canvas, &mut self.f);
         if self.shown != self.canvas.px {
             let r = draw::Rect::new(0, 0, self.canvas.w, self.canvas.h);
             self.x.put(self.win, &self.canvas, r)?;
@@ -245,9 +254,11 @@ impl App {
         match a {
             Action::Quit => self.quit = self.job.is_none(),
             Action::Refresh => self.view.update(disk::current()),
-            Action::Mount(volume) => self.start(["mount".into(), volume], None),
-            Action::Eject(disk) => self.start(["eject".into(), disk], None),
-            Action::Password(args, password) => self.start(args, Some(&password)),
+            Action::Run(args) => self.start(args, None),
+            Action::Password(args, password, keep) => {
+                self.start(args, Some(&password));
+                self.kept = keep.then_some(password);
+            }
             Action::Open(point) => self.open(&point),
         }
     }
@@ -269,7 +280,7 @@ impl App {
 
     /// Run the helper as root. Without a password sudo is tried without asking; the password goes to
     /// standard input so that it shows up nowhere.
-    fn start(&mut self, args: [String; 2], password: Option<&str>) {
+    fn start(&mut self, args: Vec<String>, password: Option<&Secret>) {
         // SAFETY: plain libc call.
         let root = unsafe { libc::geteuid() } == 0;
         let run = || -> std::io::Result<Child> {
@@ -279,7 +290,8 @@ impl App {
             } else {
                 let mut c = Command::new("sudo");
                 match password {
-                    Some(_) => c.args(["-S", "-p", "", "--"]),
+                    // -k: the password given is the one that is checked.
+                    Some(_) => c.args(["-k", "-S", "-p", "", "--"]),
                     None => c.args(["-n", "--"]),
                 };
                 c.arg(&exe);
@@ -293,19 +305,22 @@ impl App {
                 .spawn()?;
             if let (Some(p), Some(mut pipe)) = (password, child.stdin.take()) {
                 // Fails only when sudo already gave up, which reap() reports.
-                let _ = pipe.write_all(format!("{p}\n").as_bytes());
+                let _ = p.send(&mut pipe);
             }
             Ok(child)
         };
         match run() {
             Ok(child) => {
-                self.view.busy = Some(if args[0] == "mount" {
-                    tr("Memasang...", "Mounting...")
-                } else {
-                    tr(
+                self.view.busy = Some(match args[0].as_str() {
+                    "mount" => tr("Memasang...", "Mounting..."),
+                    "eject" => tr(
                         "Menulis data dan melepas, jangan cabut dulu...",
                         "Writing data, do not pull it out yet...",
-                    )
+                    ),
+                    _ => tr(
+                        "Mengubah disk, jangan cabut dulu...",
+                        "Changing the disk, do not pull it out yet...",
+                    ),
                 });
                 self.job = Some(Job {
                     child,
@@ -329,12 +344,14 @@ impl App {
         self.view.update(disk::current());
         let code = status.and_then(|s| s.code());
         if code == Some(0) {
-            if job.args[0] == "eject" {
-                self.view.dialog = Some(Dialog::message(tr(
+            self.view.dialog = match job.args[0].as_str() {
+                "mount" => None,
+                "eject" => Some(Dialog::message(tr(
                     "Sudah aman. USB boleh dicabut.",
                     "It is now safe to pull out the drive.",
-                )));
-            }
+                ))),
+                _ => Some(Dialog::message(tr("Selesai.", "Done."))),
+            };
             return;
         }
         let mut err = String::new();
@@ -344,26 +361,27 @@ impl App {
             let n = e.take(1024).read(&mut buf).unwrap_or(0);
             err = String::from_utf8_lossy(&buf[..n]).trim().to_string();
         }
-        self.view.dialog = Some(if code == Some(helper::FAILED) {
-            let head = if job.args[0] == "mount" {
-                tr("Gagal memasang.", "Could not mount.")
-            } else {
-                tr(
+        if code == Some(helper::FAILED) {
+            let head = match job.args[0].as_str() {
+                "mount" => tr("Gagal memasang.", "Could not mount."),
+                "eject" => tr(
                     "Belum bisa dilepas. Jangan cabut dulu.",
                     "Could not remove it. Do not pull it out yet.",
-                )
+                ),
+                _ => tr("Perubahan disk gagal.", "The disk could not be changed."),
             };
-            Dialog::message(&format!("{head}\n\n{err}"))
-        } else if job.typed {
-            Dialog::message(&format!(
-                "{}\n\n{err}",
-                tr(
-                    "Kata sandi salah, atau akun ini tidak boleh memakai sudo.",
-                    "Wrong password, or this account may not use sudo."
-                )
-            ))
+            self.view.dialog = Some(Dialog::message(&format!("{head}\n\n{err}")));
+            return;
+        }
+        // sudo wants a password, or refused the one it got.
+        if job.typed {
+            self.kept = None;
+            self.view.dialog = Some(Dialog::password(job.args, true));
+        } else if let Some(p) = self.kept.take() {
+            self.start(job.args, Some(&p));
+            self.kept = Some(p);
         } else {
-            Dialog::password(job.args)
-        });
+            self.view.dialog = Some(Dialog::password(job.args, false));
+        }
     }
 }
