@@ -1,0 +1,69 @@
+#!/sbin/openrc-run
+# Ruztpi Disk: check and repair the SD card at boot, when /boot/rdisk-scandisk exists.
+# It runs while the system partition is still read only. The report is /boot/rdisk-scandisk.log.
+
+description="Ruztpi ScanDisk of the SD card, when asked for"
+
+depend()
+{
+	after clock modules udev-settle
+	before fsck root localmount
+	keyword -docker -podman -jail -lxc -openvz -prefix -systemd-nspawn -vserver -wsl
+}
+
+# one NAME DEVICE CHECK-COMMAND REPAIR-COMMAND
+one() {
+	echo "== $1 ($2): $3" >> "$details"
+	$3 "$2" >> "$details" 2>&1 && { echo "$1: baik" >> "$summary"; return 1; }
+	echo "== $1 ($2): $4" >> "$details"
+	$4 "$2" >> "$details" 2>&1
+	code=$?
+	echo "== status $code" >> "$details"
+	# The repair found nothing to change.
+	[ $code -eq 0 ] && { echo "$1: baik" >> "$summary"; return 1; }
+	# Below 4 nothing is left broken: e2fsck says 3 for repaired and restart needed.
+	if [ $code -lt 4 ]; then
+		echo "$1: kerusakan diperbaiki" >> "$summary"
+	else
+		echo "$1: MASIH RUSAK, lihat rdisk-scandisk.log di /boot" >> "$summary"
+	fi
+	return 0
+}
+
+start() {
+	local dir=/run/rdisk-scandisk boot root data fixed_root=
+	boot=$(findfs "$(fstabinfo -b /boot)") || return 0
+	root=$(findfs "$(fstabinfo -b /)") || return 0
+	mkdir -p $dir/boot
+	mount -t vfat -o ro "$boot" $dir/boot || return 0
+	if [ ! -e $dir/boot/rdisk-scandisk ]; then
+		umount $dir/boot
+		return 0
+	fi
+	umount $dir/boot
+
+	ebegin "ScanDisk of the SD card, do not switch off"
+	echo "ScanDisk $(date '+%Y-%m-%d %H:%M')" > $dir/summary
+	: > $dir/details
+	# The Pi has no clock battery, so after a power cut a time of the past is normal, not damage.
+	printf '[options]\nbroken_system_clock = true\n' > $dir/e2fsck.conf
+	export E2FSCK_CONFIG=$dir/e2fsck.conf
+	summary=$dir/summary details=$dir/details
+	one Boot "$boot" "fsck.fat -n" "fsck.fat -a"
+
+	# Removed before the long checks, so that a power cut cannot make every boot check again.
+	mount -t vfat "$boot" $dir/boot && rm -f $dir/boot/rdisk-scandisk && umount $dir/boot
+
+	one Sistem "$root" "e2fsck -f -n" "e2fsck -f -y" && fixed_root=1
+	data=$(findfs LABEL=RUZTPI-DATA 2>/dev/null) &&
+		one Data "$data" "fsck.exfat -n" "fsck.exfat -y -s"
+
+	if mount -t vfat "$boot" $dir/boot; then
+		{ cat $dir/summary; echo; cat $dir/details; } > $dir/boot/rdisk-scandisk.log
+		umount $dir/boot
+	fi
+	sync
+	eend 0
+	# The repaired system partition is in use: start again so that nothing old stays in memory.
+	[ -z "$fixed_root" ] || reboot -f
+}

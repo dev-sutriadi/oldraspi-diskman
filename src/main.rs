@@ -1,10 +1,11 @@
-//! rdisk: mount, remove, partition and format USB drives, and see free space, on Raspberry Pi 1.
+//! rdisk: mount, remove, partition, format and check drives, and see free space, on Raspberry Pi 1.
 
 mod disk;
 mod draw;
 mod helper;
 mod partition;
 mod ruztpi;
+mod scan;
 mod view;
 mod x;
 
@@ -300,7 +301,7 @@ impl App {
             c.arg("--helper").args(&args).env("LC_ALL", "C");
             let mut child = c
                 .stdin(Stdio::piped())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?;
             if let (Some(p), Some(mut pipe)) = (password, child.stdin.take()) {
@@ -316,6 +317,18 @@ impl App {
                     "eject" => tr(
                         "Menulis data dan melepas, jangan cabut dulu...",
                         "Writing data, do not pull it out yet...",
+                    ),
+                    "apps-check" => tr(
+                        "Memeriksa aplikasi, bisa beberapa menit...",
+                        "Checking the programs, this takes minutes...",
+                    ),
+                    "apps-fix" => tr(
+                        "Memasang ulang, jangan matikan Pi...",
+                        "Installing again, do not switch off...",
+                    ),
+                    "scan" => tr(
+                        "Memeriksa disk, jangan cabut dulu...",
+                        "Checking the disk, do not pull it out yet...",
                     ),
                     _ => tr(
                         "Mengubah disk, jangan cabut dulu...",
@@ -344,14 +357,12 @@ impl App {
         self.view.update(disk::current());
         let code = status.and_then(|s| s.code());
         if code == Some(0) {
-            self.view.dialog = match job.args[0].as_str() {
-                "mount" => None,
-                "eject" => Some(Dialog::message(tr(
-                    "Sudah aman. USB boleh dicabut.",
-                    "It is now safe to pull out the drive.",
-                ))),
-                _ => Some(Dialog::message(tr("Selesai.", "Done."))),
-            };
+            // The helper prints a few lines at most, so they fit in the pipe.
+            let mut out = String::new();
+            if let Some(o) = job.child.stdout.take() {
+                let _ = o.take(4096).read_to_string(&mut out);
+            }
+            self.view.dialog = view::finished(&job.args[0], out.trim());
             return;
         }
         let mut err = String::new();
@@ -368,6 +379,12 @@ impl App {
                     "Belum bisa dilepas. Jangan cabut dulu.",
                     "Could not remove it. Do not pull it out yet.",
                 ),
+                "scan" | "schedule" | "report" => tr("Pemeriksaan gagal.", "The check failed."),
+                "apps-check" | "apps-fix" => tr(
+                    "Aplikasi tidak bisa diperiksa atau dipasang ulang.",
+                    "Could not check or repair the programs.",
+                ),
+                "reboot" => tr("Tidak bisa mulai ulang.", "Could not restart."),
                 _ => tr("Perubahan disk gagal.", "The disk could not be changed."),
             };
             self.view.dialog = Some(Dialog::message(&format!("{head}\n\n{err}")));

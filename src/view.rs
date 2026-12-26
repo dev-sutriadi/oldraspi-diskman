@@ -60,6 +60,11 @@ pub enum Task {
     Delete,
     Create,
     Wipe,
+    Check,
+    Repair,
+    Schedule,
+    Report,
+    Apps,
 }
 
 impl Task {
@@ -69,6 +74,14 @@ impl Task {
             Task::Delete => tr("Hapus partisi ini", "Delete this partition"),
             Task::Create => tr("Buat partisi di ruang kosong", "New partition in free space"),
             Task::Wipe => tr("Kosongkan seluruh disk", "Erase the whole disk"),
+            Task::Check => tr("Periksa saja", "Check only"),
+            Task::Repair => tr("Periksa dan perbaiki", "Check and repair"),
+            Task::Schedule => tr(
+                "Periksa kartu SD saat mulai ulang",
+                "Check the SD card at next start",
+            ),
+            Task::Report => tr("Hasil pemeriksaan kartu SD", "Result of the SD card check"),
+            Task::Apps => tr("Periksa aplikasi yang rusak", "Look for damaged programs"),
         }
     }
 }
@@ -120,11 +133,62 @@ impl Dialog {
     }
 }
 
+/// What to show when a request of the helper succeeded and printed `out`.
+pub fn finished(request: &str, out: &str) -> Option<Dialog> {
+    Some(match request {
+        "mount" | "reboot" => return None,
+        "eject" => Dialog::message(tr(
+            "Sudah aman. USB boleh dicabut.",
+            "It is now safe to pull out the drive.",
+        )),
+        "scan" | "report" | "apps-fix" => Dialog::message(out),
+        "schedule" => Dialog::Confirm(
+            tr(
+                "Kartu SD diperiksa saat Pi mulai lagi.\nBerkas yang rusak parah bisa terhapus.\nBisa beberapa menit, jangan cabut listrik.\n\n\
+                 Simpan pekerjaan Anda.\nMulai ulang sekarang?",
+                "The SD card is checked when the Pi starts again.\nBadly damaged files may be deleted.\nIt takes minutes, do not cut the power.\n\n\
+                 Save your work.\nRestart now?",
+            )
+            .into(),
+            vec!["reboot".into()],
+            false,
+        ),
+        "apps-check" if out.is_empty() => Dialog::message(tr(
+            "Semua berkas aplikasi utuh.",
+            "No damaged program files.",
+        )),
+        "apps-check" => {
+            let names: Vec<&str> = out.lines().collect();
+            let mut list = names.iter().take(4).copied().collect::<Vec<_>>().join("\n");
+            if names.len() > 4 {
+                list.push_str(&format!("\n+{}", names.len() - 4));
+            }
+            Dialog::Confirm(
+                format!(
+                    "{}\n{list}\n\n{}",
+                    tr("Berkas paket ini rusak atau hilang:", "These packages have damaged files:"),
+                    tr("Pasang ulang? Perlu internet.", "Install them again? Needs the internet.")
+                ),
+                vec!["apps-fix".into()],
+                false,
+            )
+        }
+        _ => Dialog::message(tr("Selesai.", "Done.")),
+    })
+}
+
 /// The last question, naming the disk and what is lost.
 fn confirm(task: Task, t: &Target, args: Vec<String>) -> Dialog {
     let model = if t.model.is_empty() { "USB" } else { &t.model };
     let disk = format!("{model} ({}, {})", t.disk, human(t.disk_sectors * 512));
     let what = match (task, &t.part) {
+        (Task::Repair, Some((name, _))) => format!(
+            "{name}: {}",
+            tr(
+                "salin dulu berkas penting bila bisa.\nBerkas yang rusak bisa terpotong atau hilang.",
+                "copy important files first if you can.\nDamaged files may be cut short or lost."
+            )
+        ),
         (Task::Wipe, _) | (Task::Format, None) => tr(
             "SEMUA partisi dan berkas di disk ini akan hilang.",
             "ALL partitions and files on this disk will be lost.",
@@ -144,7 +208,7 @@ fn confirm(task: Task, t: &Target, args: Vec<String>) -> Dialog {
         _ => String::new(),
     };
     let warn = match task {
-        Task::Create => "",
+        Task::Create | Task::Repair => "",
         _ => tr("Tidak bisa dibatalkan.", "This cannot be undone."),
     };
     Dialog::Confirm(format!("{}\n{disk}\n\n{what}\n{warn}", task.name()), args, false)
@@ -257,9 +321,9 @@ pub struct View {
     last: (u32, usize),
 }
 
-/// Where the three buttons are.
+/// Where the buttons are.
 fn button(i: usize) -> Rect {
-    Rect::new(6 + 104 * i as i32, BUTTON_Y, 98, 26)
+    Rect::new(6 + 86 * i as i32, BUTTON_Y, 82, 26)
 }
 
 /// A box of `h` pixels in the middle of the window.
@@ -388,6 +452,33 @@ impl View {
         Some((tasks, target))
     }
 
+    /// The checks for the selected row.
+    fn checks(&self) -> (Vec<Task>, Target) {
+        let mut target = Target {
+            disk: String::new(),
+            disk_sectors: 0,
+            model: String::new(),
+            part: None,
+            gap: None,
+        };
+        let mut tasks = Vec::new();
+        if let Some((d, v)) = self.selected() {
+            if d.bus == Bus::Sd {
+                tasks.extend([Task::Schedule, Task::Report]);
+            } else if d.bus == Bus::Usb && d.removable() {
+                if let Some(v) = v {
+                    tasks.extend([Task::Check, Task::Repair]);
+                    target.disk = d.name.clone();
+                    target.disk_sectors = d.size / 512;
+                    target.model = d.model.clone();
+                    target.part = Some((v.name.clone(), v.size / 512));
+                }
+            }
+        }
+        tasks.push(Task::Apps);
+        (tasks, target)
+    }
+
     /// What the first three buttons do now; `None` greys one out.
     fn actions(&self) -> [Option<Action>; 3] {
         let Some((d, v)) = self.selected().filter(|_| self.busy.is_none()) else {
@@ -406,6 +497,7 @@ impl View {
     fn enabled(&self, i: usize) -> bool {
         match i {
             3 => self.busy.is_none() && self.tasks().is_some(),
+            4 => self.busy.is_none(),
             _ => self.actions()[i].is_some(),
         }
     }
@@ -414,7 +506,10 @@ impl View {
         if i < 3 {
             return self.actions()[i].take();
         }
-        if self.enabled(3) {
+        if i == 4 && self.enabled(4) {
+            let (tasks, target) = self.checks();
+            self.dialog = Some(Dialog::Menu(tasks, 0, target));
+        } else if i == 3 && self.enabled(3) {
             self.dialog = self.tasks().map(|(tasks, target)| Dialog::Menu(tasks, 0, target));
         }
         None
@@ -446,7 +541,7 @@ impl View {
             self.select(i);
             return double.then(|| self.key(Key::Enter)).flatten();
         }
-        self.held = (0..4).find(|&i| button(i).contains(x, y) && self.enabled(i));
+        self.held = (0..labels().len()).find(|&i| button(i).contains(x, y) && self.enabled(i));
         None
     }
 
@@ -550,6 +645,22 @@ impl View {
                 Key::Escape => self.dialog = None,
                 Key::Enter => {
                     let (task, target) = (tasks[*sel], target.clone());
+                    self.dialog = None;
+                    let disk_args = |how: &str| {
+                        let (name, sectors) = target.part.clone().unwrap_or_default();
+                        vec!["scan".into(), name, sectors.to_string(), how.into()]
+                    };
+                    match task {
+                        Task::Check => return Some(Action::Run(disk_args("check"))),
+                        Task::Report => return Some(run(["report"])),
+                        Task::Apps => return Some(run(["apps-check"])),
+                        Task::Repair => {
+                            self.dialog = Some(confirm(task, &target, disk_args("repair")));
+                            return None;
+                        }
+                        Task::Schedule => return Some(run(["schedule"])),
+                        _ => {}
+                    }
                     self.dialog = Some(match (task, &target.part) {
                         (Task::Delete, Some((name, sectors))) => {
                             let args = vec!["delete".into(), name.clone(), sectors.to_string()];
@@ -741,12 +852,13 @@ impl View {
     }
 }
 
-fn labels() -> [&'static str; 4] {
+fn labels() -> [&'static str; 5] {
     [
         tr("Pasang", "Mount"),
         tr("Buka", "Open"),
         tr("Lepas", "Remove"),
         tr("Atur...", "Edit..."),
+        "ScanDisk",
     ]
 }
 
@@ -869,7 +981,11 @@ fn draw_dialog(c: &mut Canvas, f: &mut Fonts, d: &mut Dialog) {
                 c,
                 b.x + 14,
                 b.y + 12,
-                tr("Atur disk", "Edit the disk"),
+                if matches!(tasks.last(), Some(Task::Apps)) {
+                    "ScanDisk"
+                } else {
+                    tr("Atur disk", "Edit the disk")
+                },
                 true,
                 DARK,
             );

@@ -4,6 +4,7 @@
 
 use crate::disk::{self, Disk, Volume};
 use crate::partition;
+use crate::scan;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -266,6 +267,12 @@ pub fn main(args: &[String]) -> i32 {
         ["create", disk, seen, start, len, fs, label] => partition::create(disk, seen, start, len, fs, label),
         ["delete", part, seen] => partition::delete(part, seen),
         ["wipe", disk, seen, fs, label] => partition::wipe(disk, seen, fs, label),
+        ["scan", part, seen, how] => scan::volume(part, seen, how),
+        ["schedule"] => scan::schedule(),
+        ["report"] => scan::report(),
+        ["apps-check"] => scan::apps_check(),
+        ["apps-fix"] => scan::apps_fix(),
+        ["reboot"] => run("reboot", &[]),
         _ => Err("permintaan tidak dikenal".to_string()),
     };
     match done {

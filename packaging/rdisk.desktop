@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Ruztpi Disk
-Comment=Pasang dan lepas USB, lihat sisa ruang
-Comment[en]=Mount and remove USB drives, see free space
+Comment=Pasang dan lepas USB, periksa disk, lihat sisa ruang
+Comment[en]=Mount and remove USB drives, check disks, see free space
 Exec=rdisk
 Icon=ruztpi-disk
 Terminal=false
